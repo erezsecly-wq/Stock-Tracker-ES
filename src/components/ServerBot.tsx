@@ -78,7 +78,7 @@ export default function ServerBot({ theme, themeVal, token, stocks, onUnauthoriz
   const [takeProfitPct, setTakeProfitPct] = useState(0);
   const [brokerCommission, setBrokerCommission] = useState(1.0);
   const [adaptive, setAdaptive] = useState(true);
-  const [trailingStopPct, setTrailingStopPct] = useState(4);
+  const [trailingStopPct, setTrailingStopPct] = useState(0);
   const [cooldownMin, setCooldownMin] = useState(15);
   const [tickers, setTickers] = useState<TickerCfg[]>([]);
   const [loadedOnce, setLoadedOnce] = useState(false);
@@ -321,22 +321,22 @@ export default function ServerBot({ theme, themeVal, token, stocks, onUnauthoriz
                 onChange={e => setStartingCapital(parseFloat(e.target.value) || 0)} />
             </div>
             <div>
-              <label className={lbl}>גודל פוזיציה (% מההון לכל קנייה)</label>
+              <label className={lbl}>גודל פוזיציה מקסימלי (% מההון) — בפועל לפי סיכון 1%</label>
               <input type="number" className={input} value={positionSizePct}
                 onChange={e => setPositionSizePct(parseFloat(e.target.value) || 0)} />
             </div>
             <div>
-              <label className={lbl}>Stop-Loss (% מתחת לעלות, 0=כבוי)</label>
+              <label className={lbl}>Stop-Loss מקסימלי (%) — בפועל 2.5×ATR, לא יותר מזה</label>
               <input type="number" className={input} value={stopLossPct}
                 onChange={e => setStopLossPct(parseFloat(e.target.value) || 0)} />
             </div>
             <div>
-              <label className={lbl}>Take-Profit (% מעל עלות, 0=לפי סף מכירה)</label>
+              <label className={lbl}>Take-Profit קבוע (%, 0=יציאה חכמה מעל SMA5)</label>
               <input type="number" className={input} value={takeProfitPct}
                 onChange={e => setTakeProfitPct(parseFloat(e.target.value) || 0)} />
             </div>
             <div>
-              <label className={lbl}>Trailing-Stop (% נעילת רווח מהשיא, 0=כבוי)</label>
+              <label className={lbl}>Trailing-Stop (% מהשיא, נדרך רק אחרי +2×ATR, 0=כבוי)</label>
               <input type="number" className={input} value={trailingStopPct}
                 onChange={e => setTrailingStopPct(parseFloat(e.target.value) || 0)} />
             </div>
@@ -356,7 +356,7 @@ export default function ServerBot({ theme, themeVal, token, stocks, onUnauthoriz
             </label>
             {adaptive && (
               <p className={`text-[11px] ${theme.textMuted} leading-relaxed`}>
-                כשמופעל, הבוט מנתח מגמה ותנודתיות אחת לדקה ומעדכן אוטומטית את ספי הקנייה/מכירה לכל מניה מופעלת.
+                אסטרטגיה v2 (נרות יומיים): קונה רק מניות במגמת עלייה (מעל ממוצע 200) כשהשוק (SPY) מעל ממוצע 200, אחרי ירידה קצרה (RSI2 &lt; 10), ורק ב-45 הדקות האחרונות של המסחר — לא בפתיחה. עד 8 פוזיציות, ללא מיצוע כלפי מטה. יוצא כשהמחיר חוזר מעל ממוצע 5 ימים, בסטופ 2.5×ATR או אחרי 10 ימי מסחר. ספי הקנייה/מכירה בטבלה מחושבים אוטומטית ומוצגים לעיון בלבד.
               </p>
             )}
           </div>

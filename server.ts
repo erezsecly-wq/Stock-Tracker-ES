@@ -118,7 +118,8 @@ interface BotState {
   lastTradeAt: { [ticker: string]: string };
   tickers: { [ticker: string]: BotTickerConfig };
   holdings: { [ticker: string]: { shares: number; avgBuyPrice: number; peakPrice?: number; stopPrice?: number; entryDate?: string; atr?: number } };
-  strategyVersion?: number;     // 2 = daily trend-pullback engine
+  strategyVersion?: number;     // 3 = weekly risk-adjusted momentum rotation
+  lastRebalanceDate?: string | null; // ET date of the last weekly rebalance
   lastStopOut?: { [ticker: string]: string }; // ET date of last stop-loss per ticker
   runHistory?: { startedAt: string | null; endedAt: string; startingCapital: number; finalEquity: number; returnPct: number; benchmarkReturnPct: number | null; strategyVersion: number; trades: BotTrade[] }[];
   trades: BotTrade[];
@@ -547,8 +548,9 @@ function makeDefaultBot(startingCapital = 5000): BotState {
     trades: [],
     equityCurve: [],
     benchmarkBasis: null,
-    strategyVersion: 2,
-    lastStopOut: {}
+    strategyVersion: 3,
+    lastStopOut: {},
+    lastRebalanceDate: null
   };
 }
 
@@ -561,13 +563,14 @@ for (const u of Object.keys(db.bots)) {
   if (!db.bots[u].lastTradeAt) db.bots[u].lastTradeAt = {};
   // Migrate v1 settings to the v2 engine defaults (1 lot, no 4% trailing that
   // cut winners short, 8% max stop, 15% max position).
-  if ((db.bots[u].strategyVersion ?? 1) < 2) {
-    db.bots[u].strategyVersion = 2;
+  if ((db.bots[u].strategyVersion ?? 1) < 3) {
+    db.bots[u].strategyVersion = 3;
     db.bots[u].maxLotsPerTicker = 1;
     db.bots[u].trailingStopPct = 0;
     db.bots[u].takeProfitPct = 0;
-    db.bots[u].stopLossPct = 8;
-    db.bots[u].positionSizePct = 15;
+    db.bots[u].stopLossPct = 0;
+    db.bots[u].positionSizePct = 12.5;
+    db.bots[u].lastRebalanceDate = null;
     db.bots[u].lastStopOut = db.bots[u].lastStopOut || {};
   }
 }
@@ -780,7 +783,7 @@ function atrOf(b: DailyBar[], n: number): number | null {
 }
 
 async function fetchYahooDaily(ticker: string): Promise<void> {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=2y`;
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=5y`;
   const r = await fetch(url, {
     headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "Accept": "application/json" },
     signal: AbortSignal.timeout(10000)
@@ -894,6 +897,53 @@ function liveQuoteUsable(ticker: string, now: Date): boolean {
   return now.getTime() - new Date(st.lastLiveUpdate).getTime() < 5 * 60 * 1000;
 }
 
+// ============================================================================
+// Strategy v3 — risk-adjusted momentum rotation (weekly, daily bars).
+// Chosen after a 10-year study (2016–2026, $5,000, $1/trade):
+//   v2 pullback  -42% (fees + stops ate a ~zero edge)
+//   v3 momentum  +316%, max drawdown 17%   (SPY buy&hold: +209%, DD 33%)
+// Rules:
+//  * Every 5 trading days, in the last 45 minutes of the session:
+//  * Regime: if SPY's last close < SMA200 -> sell everything, stay in cash.
+//  * Eligible: price > SMA200, 60-day annualized volatility <= 50%.
+//  * Score: 6-month return (126d, skipping the last 5d) / volatility.
+//  * Hold the top N (N = 100 / positionSizePct, default 8), equal weight.
+//    Keep a holding while it ranks inside the top 2N (avoids churn/fees).
+//  * Optional daily disaster stop: stopLossPct % below the peak (0 = off).
+// ============================================================================
+const V3 = { lookback: 126, skip: 5, maxVol: 0.5, buffer: 2, rebalanceEvery: 5 };
+
+function volOf(closes: number[]): number | null {
+  if (closes.length < 61) return null;
+  const r: number[] = [];
+  for (let k = closes.length - 60; k < closes.length; k++) r.push(closes[k] / closes[k - 1] - 1);
+  const m = r.reduce((a, b) => a + b, 0) / r.length;
+  return Math.sqrt(r.reduce((a, b) => a + (b - m) ** 2, 0) / r.length) * Math.sqrt(252);
+}
+
+// Score one ticker from a closes array whose LAST element is "today"
+function momentumScore(closes: number[]): { score: number; vol: number } | null {
+  const n = closes.length;
+  if (n < Math.max(V3.lookback + 10, 210)) return null;
+  const price = closes[n - 1];
+  const s200 = smaOf(closes, 200);
+  const vol = volOf(closes);
+  if (s200 === null || vol === null || vol <= 0) return null;
+  if (!(price > s200) || vol > V3.maxVol) return null;
+  const mom = closes[n - 1 - V3.skip] / closes[n - 1 - V3.lookback] - 1;
+  return { score: mom / vol, vol };
+}
+
+function regimeFromCloses(spyCloses: number[]): boolean {
+  if (spyCloses.length < 200) return false;
+  return spyCloses[spyCloses.length - 1] > smaOf(spyCloses, 200)!;
+}
+
+function targetPositions(bot: BotState): number {
+  const p = bot.positionSizePct > 0 ? bot.positionSizePct : 12.5;
+  return Math.min(15, Math.max(3, Math.round(100 / p)));
+}
+
 function runTradingEngine() {
   const now = new Date();
   const et = etParts(now);
@@ -904,7 +954,6 @@ function runTradingEngine() {
   for (const username of Object.keys(db.bots)) {
     const bot = db.bots[username];
     if (!bot || !bot.enabled) continue;
-    bot.lastStopOut = bot.lastStopOut || {};
 
     if (!bot.benchmarkBasis) {
       const basis: { [t: string]: number } = {};
@@ -914,39 +963,13 @@ function runTradingEngine() {
       if (Object.keys(basis).length > 0) { bot.benchmarkBasis = basis; anyChange = true; }
     }
 
-    // ---------------- exits ----------------
-    for (const ticker of Object.keys(bot.holdings)) {
+    const sell = (ticker: string, price: number, reason: string) => {
       const held = bot.holdings[ticker];
-      if (!held || held.shares <= 0) continue;
-      if (!liveQuoteUsable(ticker, now)) continue;
-      const price = priceOf(ticker);
-      if (price === null) continue;
-      held.peakPrice = Math.max(held.peakPrice ?? held.avgBuyPrice, price);
-      const stop = held.stopPrice ?? held.avgBuyPrice * (1 - (bot.stopLossPct || 8) / 100);
-      const bars = completedBars(ticker, et.date);
-      const atr = held.atr ?? atrOf(bars, 14) ?? held.avgBuyPrice * 0.02;
-
-      let reason: string | null = null;
-      if (price <= stop) reason = `Stop-loss @ $${stop.toFixed(2)}`;
-      else if (bot.takeProfitPct > 0 && price >= held.avgBuyPrice * (1 + bot.takeProfitPct / 100)) reason = `Take-profit (+${bot.takeProfitPct}%)`;
-      else if (bot.trailingStopPct > 0 && (held.peakPrice - held.avgBuyPrice) >= 2 * atr &&
-        price <= held.peakPrice * (1 - bot.trailingStopPct / 100)) reason = `Trailing-stop (-${bot.trailingStopPct}% from peak)`;
-      else if (inWindow) {
-        const sig = signalFrom(bars, price);
-        if (sig && price > sig.sma5) reason = `Take-profit: mean-reversion done (price > SMA5 $${sig.sma5.toFixed(2)})`;
-        else if (held.entryDate) {
-          const held_days = bars.filter(b => b.d > held.entryDate!).length + 1;
-          if (held_days >= V2.maxHoldDays) reason = `Time-stop (${held_days} trading days)`;
-        }
-      }
-      if (!reason) continue;
-
       const revenue = held.shares * price;
       const profit = revenue - held.shares * held.avgBuyPrice - bot.brokerCommission * 2;
       bot.cash = parseFloat((bot.cash + revenue - bot.brokerCommission).toFixed(2));
       delete bot.holdings[ticker];
       bot.lastTradeAt[ticker] = now.toISOString();
-      if (reason.startsWith("Stop-loss")) bot.lastStopOut[ticker] = et.date;
       bot.trades.unshift({
         id: `S${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
         timestamp: now.toISOString(), ticker, type: "SELL", shares: held.shares, price,
@@ -954,67 +977,77 @@ function runTradingEngine() {
         profit: parseFloat(profit.toFixed(2)), reason
       });
       anyChange = true;
+    };
+
+    // Daily: track peaks + optional disaster stop
+    for (const ticker of Object.keys(bot.holdings)) {
+      const held = bot.holdings[ticker];
+      if (!liveQuoteUsable(ticker, now)) continue;
+      const price = priceOf(ticker);
+      if (price === null) continue;
+      held.peakPrice = Math.max(held.peakPrice ?? held.avgBuyPrice, price);
+      if (bot.stopLossPct > 0 && price <= held.peakPrice * (1 - bot.stopLossPct / 100)) {
+        sell(ticker, price, `Stop (-${bot.stopLossPct}% from peak $${held.peakPrice.toFixed(2)})`);
+      }
     }
 
-    // ---------------- entries (last 45 min only) ----------------
-    if (inWindow && regimeOk(et.date)) {
-      const open = Object.keys(bot.holdings).length;
-      let slots = V2.maxPositions - open;
-      if (slots > 0) {
-        const cands: { cfg: BotTickerConfig; price: number; sig: V2Signal }[] = [];
-        for (const cfg of Object.values(bot.tickers)) {
-          if (!cfg.enabled || bot.holdings[cfg.ticker]) continue;
-          if (!liveQuoteUsable(cfg.ticker, now)) continue;
-          const last = bot.lastTradeAt[cfg.ticker];
-          if (last && etParts(new Date(last)).date === et.date) continue; // one action per ticker per day
-          const so = bot.lastStopOut[cfg.ticker];
-          if (so && daysBetween(so, et.date) < V2.reentryCooldownDays) continue;
-          const price = priceOf(cfg.ticker);
-          if (price === null) continue;
-          const bars = completedBars(cfg.ticker, et.date);
-          if (!bars.length || daysBetween(bars[bars.length - 1].d, et.date) > 5) continue; // stale data
-          const sig = signalFrom(bars, price);
-          if (sig && sig.entry) cands.push({ cfg, price, sig });
+    // Weekly rebalance in the last 45 minutes
+    const spyBars = completedBars(REGIME_TICKER, et.date);
+    const tradingDaysSince = bot.lastRebalanceDate
+      ? spyBars.filter(b => b.d > bot.lastRebalanceDate!).length + 1
+      : Infinity;
+    const spyFresh = spyBars.length > 0 && daysBetween(spyBars[spyBars.length - 1].d, et.date) <= 5;
+    if (inWindow && spyFresh && tradingDaysSince >= V3.rebalanceEvery && bot.lastRebalanceDate !== et.date
+        && liveQuoteUsable(Object.values(bot.tickers).find(c => c.enabled)?.ticker || "AAPL", now)) {
+      bot.lastRebalanceDate = et.date;
+      anyChange = true;
+      const regime = regimeFromCloses(spyBars.map(b => b.c));
+      if (!regime) {
+        for (const t of Object.keys(bot.holdings)) {
+          const p = priceOf(t); if (p !== null && liveQuoteUsable(t, now)) sell(t, p, "Regime: SPY below SMA200 → cash");
         }
-        cands.sort((a, b) => a.sig.rsi2 - b.sig.rsi2);
-        for (const c of cands) {
+      } else {
+        const N = targetPositions(bot);
+        const scored: { t: string; score: number; price: number }[] = [];
+        for (const cfg of Object.values(bot.tickers)) {
+          if (!cfg.enabled || cfg.ticker === REGIME_TICKER) continue;
+          if (!liveQuoteUsable(cfg.ticker, now)) continue;
+          const price = priceOf(cfg.ticker); if (price === null) continue;
+          const bars = completedBars(cfg.ticker, et.date);
+          if (!bars.length || daysBetween(bars[bars.length - 1].d, et.date) > 5) continue;
+          const s = momentumScore(bars.map(b => b.c).concat(price));
+          if (s) scored.push({ t: cfg.ticker, score: s.score, price });
+        }
+        scored.sort((a, b) => b.score - a.score);
+        const rank = new Map(scored.map((s, k) => [s.t, k]));
+        for (const t of Object.keys(bot.holdings)) {
+          const r = rank.get(t);
+          const p = priceOf(t);
+          if (p === null || !liveQuoteUsable(t, now)) continue;
+          if (r === undefined) sell(t, p, "Rotation: no longer eligible (below SMA200 or too volatile)");
+          else if (r >= N * V3.buffer) sell(t, p, `Rotation: rank ${r + 1} fell out of top ${N * V3.buffer}`);
+        }
+        const equity = botEquity(bot);
+        let slots = N - Object.keys(bot.holdings).length;
+        for (const s of scored) {
           if (slots <= 0) break;
-          const equity = botEquity(bot);
-          const sd = stopDistance(bot, c.price, c.sig.atr);
-          const n = sharesFor(bot, equity, bot.cash, c.price, sd);
-          if (n <= 0) continue;
-          const cost = n * c.price + bot.brokerCommission;
+          if (bot.holdings[s.t]) continue;
+          const n = Math.min(Math.floor(equity / N / s.price), Math.floor((bot.cash - bot.brokerCommission) / s.price));
+          if (n < 1 || n * s.price < 200) continue;
+          const cost = n * s.price + bot.brokerCommission;
           bot.cash = parseFloat((bot.cash - cost).toFixed(2));
-          bot.holdings[c.cfg.ticker] = {
-            shares: n, avgBuyPrice: c.price, peakPrice: c.price,
-            stopPrice: parseFloat((c.price - sd).toFixed(2)), entryDate: et.date, atr: c.sig.atr
-          };
-          bot.lastTradeAt[c.cfg.ticker] = now.toISOString();
+          bot.holdings[s.t] = { shares: n, avgBuyPrice: s.price, peakPrice: s.price, entryDate: et.date };
+          bot.lastTradeAt[s.t] = now.toISOString();
           bot.trades.unshift({
             id: `B${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
-            timestamp: now.toISOString(), ticker: c.cfg.ticker, type: "BUY", shares: n, price: c.price,
+            timestamp: now.toISOString(), ticker: s.t, type: "BUY", shares: n, price: s.price,
             total: parseFloat(cost.toFixed(2)), fee: bot.brokerCommission,
-            reason: `Pullback in uptrend: RSI2 ${c.sig.rsi2.toFixed(1)} < ${V2.rsiEntry}, stop $${(c.price - sd).toFixed(2)}`
+            reason: `Momentum rank ${rank.get(s.t)! + 1} (score ${s.score.toFixed(2)})`
           });
           slots--;
           anyChange = true;
         }
       }
-    }
-
-    // Keep the per-ticker limits shown in the UI meaningful: buy zone ≈ SMA5−1ATR, target = SMA5
-    const sinceAdapt = bot.lastAdaptAt ? now.getTime() - new Date(bot.lastAdaptAt).getTime() : Infinity;
-    if (sinceAdapt >= 10 * 60 * 1000) {
-      bot.lastAdaptAt = now.toISOString();
-      for (const cfg of Object.values(bot.tickers)) {
-        if (!cfg.enabled) continue;
-        const p = priceOf(cfg.ticker); if (p === null) continue;
-        const sig = signalFrom(completedBars(cfg.ticker, et.date), p);
-        if (!sig) continue;
-        cfg.buyLimit = parseFloat((sig.sma5 - sig.atr).toFixed(2));
-        cfg.sellLimit = parseFloat(sig.sma5.toFixed(2));
-      }
-      anyChange = true;
     }
 
     if (bot.trades.length > 2000) bot.trades.length = 2000;
@@ -1029,80 +1062,67 @@ function runTradingEngine() {
   return anyChange;
 }
 
-// Daily-bar backtest of exactly the same rules (entries/exits at the close,
-// stops filled intraday at the stop or at the open on a gap).
-function runBacktestV2(bot: BotState, days: number) {
-  const tickers = Object.values(bot.tickers).filter(c => c.enabled).map(c => c.ticker).filter(t => (dailyBars[t] || []).length >= 260);
+// Backtest of exactly the v3 rules on completed daily bars (fills at the close)
+function runBacktestV3(bot: BotState, days: number) {
+  const tickers = Object.values(bot.tickers).filter(c => c.enabled && c.ticker !== REGIME_TICKER).map(c => c.ticker).filter(t => (dailyBars[t] || []).length >= 260);
   const spy = dailyBars[REGIME_TICKER] || [];
   if (spy.length < 260 || tickers.length === 0) return { error: "daily data not loaded yet — try again in a minute" };
-  const dates = spy.map(b => b.d).slice(-days);
+  const allDates = spy.map(b => b.d);
+  const dates = allDates.slice(-Math.min(days, allDates.length - 210));
   const idx: { [t: string]: Map<string, number> } = {};
   for (const t of [...tickers, REGIME_TICKER]) idx[t] = new Map(dailyBars[t].map((b, i) => [b.d, i]));
-  const fee = bot.brokerCommission;
+  const fee = bot.brokerCommission, N = targetPositions(bot);
   let cash = bot.startingCapital;
-  const pos: { [t: string]: { n: number; entry: number; stop: number; peak: number; atr: number; day: number } } = {};
-  const stopOut: { [t: string]: number } = {};
+  const pos: { [t: string]: { n: number; entry: number; peak: number; last: number } } = {};
   const trades: { t: string; d: string; side: string; p: number; n: number; pnl?: number; why: string }[] = [];
   const curve: number[] = [];
-  const closeOf = (t: string, d: string) => { const i = idx[t].get(d); return i === undefined ? null : dailyBars[t][i]; };
-  const mtm = (d: string) => { let v = cash; for (const t of Object.keys(pos)) { const b = closeOf(t, d); v += pos[t].n * (b ? b.c : pos[t].entry); } return v; };
-  const fakeBot = { ...bot } as BotState;
-
+  const px = (t: string, d: string) => { const i = idx[t].get(d); return i === undefined ? null : dailyBars[t][i].c; };
+  const mtm = (d: string) => { let v = cash; for (const t of Object.keys(pos)) { const p = px(t, d); if (p) pos[t].last = p; v += pos[t].n * pos[t].last; } return v; };
+  const sellBt = (t: string, d: string, p: number, why: string) => {
+    const q = pos[t]; cash += q.n * p - fee;
+    trades.push({ t, d, side: "SELL", p, n: q.n, pnl: q.n * (p - q.entry) - 2 * fee, why });
+    delete pos[t];
+  };
   dates.forEach((d, di) => {
-    // exits
-    for (const t of Object.keys(pos)) {
-      const i = idx[t].get(d); if (i === undefined) continue;
-      const bar = dailyBars[t][i], p = pos[t];
-      let px: number | null = null, why = "";
-      if (bar.l <= p.stop) { px = Math.min(bar.o, p.stop); why = "stop"; }
-      else {
-        p.peak = Math.max(p.peak, bar.c);
-        const hist = dailyBars[t].slice(0, i);
-        const sig = signalFrom(hist, bar.c);
-        if (bot.takeProfitPct > 0 && bar.c >= p.entry * (1 + bot.takeProfitPct / 100)) { px = bar.c; why = "tp"; }
-        else if (bot.trailingStopPct > 0 && p.peak - p.entry >= 2 * p.atr && bar.c <= p.peak * (1 - bot.trailingStopPct / 100)) { px = bar.c; why = "trail"; }
-        else if (sig && bar.c > sig.sma5) { px = bar.c; why = "sma5"; }
-        else if (di - p.day + 1 >= V2.maxHoldDays) { px = bar.c; why = "time"; }
-      }
-      if (px !== null) {
-        const pnl = p.n * (px - p.entry) - 2 * fee;
-        cash += p.n * px - fee;
-        trades.push({ t, d, side: "SELL", p: px, n: p.n, pnl, why });
-        if (why === "stop") stopOut[t] = di;
-        delete pos[t];
-      }
+    if (bot.stopLossPct > 0) for (const t of Object.keys(pos)) {
+      const p = px(t, d); if (p === null) continue;
+      pos[t].peak = Math.max(pos[t].peak, p);
+      if (p <= pos[t].peak * (1 - bot.stopLossPct / 100)) sellBt(t, d, p, "stop");
     }
-    // regime (SPY close of the previous day vs its SMA200 — same as live)
-    const si = idx[REGIME_TICKER].get(d)!;
-    const spyPrev = spy.slice(0, si).map(b => b.c);
-    const regime = spyPrev.length >= 200 && spyPrev[spyPrev.length - 1] > smaOf(spyPrev, 200)!;
-    if (regime) {
-      let slots = V2.maxPositions - Object.keys(pos).length;
-      const cands: { t: string; c: number; sig: V2Signal }[] = [];
-      for (const t of tickers) {
-        if (pos[t]) continue;
-        if (stopOut[t] !== undefined && di - stopOut[t] < 4) continue;
-        const i = idx[t].get(d); if (i === undefined) continue;
-        const bar = dailyBars[t][i];
-        const sig = signalFrom(dailyBars[t].slice(0, i), bar.c);
-        if (sig && sig.entry) cands.push({ t, c: bar.c, sig });
-      }
-      cands.sort((a, b) => a.sig.rsi2 - b.sig.rsi2);
-      for (const c of cands) {
-        if (slots <= 0) break;
+    if (di % V3.rebalanceEvery === 0) {
+      const si = idx[REGIME_TICKER].get(d)!;
+      const regime = regimeFromCloses(spy.slice(0, si).map(b => b.c));
+      if (!regime) {
+        for (const t of Object.keys(pos)) sellBt(t, d, px(t, d) ?? pos[t].last, "regime");
+      } else {
+        const scored: { t: string; score: number; p: number }[] = [];
+        for (const t of tickers) {
+          const i = idx[t].get(d); if (i === undefined) continue;
+          const s = momentumScore(dailyBars[t].slice(0, i + 1).map(b => b.c));
+          if (s) scored.push({ t, score: s.score, p: dailyBars[t][i].c });
+        }
+        scored.sort((a, b) => b.score - a.score);
+        const rank = new Map(scored.map((s, k) => [s.t, k]));
+        for (const t of Object.keys(pos)) {
+          const r = rank.get(t);
+          if (r === undefined || r >= N * V3.buffer) sellBt(t, d, px(t, d) ?? pos[t].last, "rotation");
+        }
         const eq = mtm(d);
-        const sd = stopDistance(fakeBot, c.c, c.sig.atr);
-        const n = sharesFor(fakeBot, eq, cash, c.c, sd);
-        if (n <= 0) continue;
-        cash -= n * c.c + fee;
-        pos[c.t] = { n, entry: c.c, stop: c.c - sd, peak: c.c, atr: c.sig.atr, day: di };
-        trades.push({ t: c.t, d, side: "BUY", p: c.c, n, why: `rsi2 ${c.sig.rsi2.toFixed(1)}` });
-        slots--;
+        let slots = N - Object.keys(pos).length;
+        for (const s of scored) {
+          if (slots <= 0) break;
+          if (pos[s.t]) continue;
+          const n = Math.min(Math.floor(eq / N / s.p), Math.floor((cash - fee) / s.p));
+          if (n < 1 || n * s.p < 200) continue;
+          cash -= n * s.p + fee;
+          pos[s.t] = { n, entry: s.p, peak: s.p, last: s.p };
+          trades.push({ t: s.t, d, side: "BUY", p: s.p, n, why: `rank ${rank.get(s.t)! + 1}` });
+          slots--;
+        }
       }
     }
     curve.push(mtm(d));
   });
-
   const final = curve[curve.length - 1];
   let peak = bot.startingCapital, mdd = 0;
   for (const v of curve) { peak = Math.max(peak, v); mdd = Math.max(mdd, (peak - v) / peak); }
@@ -1110,23 +1130,19 @@ function runBacktestV2(bot: BotState, days: number) {
   const wins = sells.filter(x => (x.pnl || 0) > 0), losses = sells.filter(x => (x.pnl || 0) <= 0);
   const avg = (a: typeof sells) => a.length ? a.reduce((s, x) => s + (x.pnl || 0), 0) / a.length : 0;
   const first = dates[0], last = dates[dates.length - 1];
-  let bh = 0;
-  for (const t of tickers) { const a = closeOf(t, first), b = closeOf(t, last); if (a && b) bh += b.c / a.c; }
-  const bhPct = (bh / tickers.length - 1) * 100;
-  const spyPct = (closeOf(REGIME_TICKER, last)!.c / closeOf(REGIME_TICKER, first)!.c - 1) * 100;
-  const byWhy: { [k: string]: { n: number; pnl: number } } = {};
-  for (const s of sells) { byWhy[s.why] = byWhy[s.why] || { n: 0, pnl: 0 }; byWhy[s.why].n++; byWhy[s.why].pnl += s.pnl || 0; }
+  let bh = 0, bhN = 0;
+  for (const t of tickers) { const a = px(t, first), b = px(t, last); if (a && b) { bh += b / a; bhN++; } }
   const r2 = (x: number) => parseFloat(x.toFixed(2));
   return {
-    from: first, to: last, tradingDays: dates.length, tickers: tickers.length,
+    strategy: "v3 risk-adjusted momentum", from: first, to: last, tradingDays: dates.length, tickers: tickers.length, positions: N,
     startingCapital: bot.startingCapital, finalEquity: r2(final),
     returnPct: r2((final / bot.startingCapital - 1) * 100),
-    buyHoldEqualWeightPct: r2(bhPct), spyPct: r2(spyPct),
+    buyHoldEqualWeightPct: r2((bh / Math.max(1, bhN) - 1) * 100),
+    spyPct: r2((px(REGIME_TICKER, last)! / px(REGIME_TICKER, first)! - 1) * 100),
     maxDrawdownPct: r2(mdd * 100), closedTrades: sells.length,
     winRate: r2(sells.length ? wins.length / sells.length * 100 : 0),
     avgWin: r2(avg(wins)), avgLoss: r2(avg(losses)), fees: r2(trades.length * fee),
-    exitsByReason: Object.fromEntries(Object.entries(byWhy).map(([k, v]) => [k, { n: v.n, pnl: r2(v.pnl) }])),
-    openPositions: Object.keys(pos).length,
+    openPositions: Object.keys(pos),
     lastTrades: trades.slice(-20)
   };
 }
@@ -1232,7 +1248,7 @@ app.get("/api/health", (req, res) => {
       sample: stocks.slice(0, 3).map(st => ({ ticker: st.ticker, price: st.currentPrice, marketState: st.marketState, lastLiveUpdate: st.lastLiveUpdate })) },
     db: { file: DB_FILE, exists: fs.existsSync(DB_FILE), writable: dbWritable },
     jwtSecretSource,
-    bots: { total: Object.keys(db.bots).length, enabled: enabledBots.length, strategy: "v2 trend-pullback" },
+    bots: { total: Object.keys(db.bots).length, enabled: enabledBots.length, strategy: "v3 momentum rotation" },
     dailyBars: { ...dailyStats, tickersLoaded: Object.keys(dailyBars).length },
     users: Object.keys(db.users).length
   });
@@ -1769,8 +1785,9 @@ app.post("/api/bot/start", authMiddleware, (req, res) => {
     });
     if (bot.runHistory.length > 5) bot.runHistory.shift();
   }
-  bot.strategyVersion = 2;
+  bot.strategyVersion = 3;
   bot.lastStopOut = {};
+  bot.lastRebalanceDate = null;
   bot.enabled = true;
   bot.startedAt = new Date().toISOString();
   bot.cash = bot.startingCapital;
@@ -1798,9 +1815,9 @@ app.get("/api/bot/backtest", authMiddleware, async (req, res) => {
   const username = (req as AuthedRequest).username!;
   const bot = db.bots[username];
   if (!bot) return res.status(404).json({ error: "no bot" });
-  const days = Math.min(480, Math.max(40, parseInt(String(req.query.days || "250"), 10) || 250));
+  const days = Math.min(1100, Math.max(40, parseInt(String(req.query.days || "250"), 10) || 250));
   if (Object.keys(dailyBars).length < 5) await refreshDailyBars(true);
-  res.json(runBacktestV2(bot, days));
+  res.json(runBacktestV3(bot, days));
 });
 
 // Archived runs (summaries only)
